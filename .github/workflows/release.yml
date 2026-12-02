@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish (for example v0.1.0). Must match the version in Cargo.toml."
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS (Apple silicon)
+    runs-on: macos-14
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: swatinem/rust-cache@v2
+
+      - name: Resolve tag
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          TAG="${TAG#v}"
+          MANIFEST_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$TAG" != "$MANIFEST_VERSION" ]; then
+            printf 'error: tag %s does not match Cargo.toml version %s\n' "$TAG" "$MANIFEST_VERSION" >&2
+            exit 1
+          fi
+          echo "version=$MANIFEST_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building Lela File Convertor $MANIFEST_VERSION"
+
+      - name: Verify
+        run: |
+          cargo fmt --all --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Fetch ffmpeg
+        run: ./scripts/fetch_ffmpeg.sh
+
+      - name: Test
+        run: cargo test
+
+      - name: Package app and DMG
+        run: MAKE_DMG=1 ./scripts/package_macos.sh
+
+      - name: Archive app bundle
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/Lela File Convertor.app" \
+            "dist/Lela-File-Convertor-${{ steps.version.outputs.version }}-macos-arm64.zip"
+
+      - name: Checksums
+        run: |
+          cd dist
+          shasum -a 256 *.zip *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            dist/*.zip
+            dist/*.dmg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', steps.version.outputs.version) || github.ref_name }}
+          name: Lela File Convertor ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          body: |
+            Lela File Convertor ${{ steps.version.outputs.version }} for macOS on Apple silicon.
+
+            **Install:** unzip, drag `Lela File Convertor.app` into Applications, then
+            right-click → Open the first time. This build is ad-hoc signed, not notarized,
+            so Gatekeeper blocks a normal double-click launch until you approve it once.
+
+            ffmpeg is bundled inside `Contents/Resources/bin`.
+
+            **Verify the download:**
+
+            ```bash
+            shasum -a 256 -c SHA256SUMS.txt
+            ```
+
+            Licensed under MIT — see LICENSE and THIRD_PARTY_NOTICES.md.
+          files: |
+            dist/*.zip
+            dist/*.dmg
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: false

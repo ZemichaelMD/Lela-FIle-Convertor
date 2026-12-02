@@ -1,0 +1,5 @@
+/target
+/dist
+/vendor/ffmpeg
+.DS_Store
+.commandcode/
